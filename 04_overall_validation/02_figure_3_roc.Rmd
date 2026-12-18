@@ -1,0 +1,200 @@
+---
+title: "LEACH-LC验证集：5年ROC曲线（R = 12.5%）"
+output: html_document
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+七个模型叠加展示5年时间依赖ROC曲线，右下方列出AUC及95%CI。
+LEACH-LC使用ELWF，六个基模型使用已有重校准风险。
+图形使用与主分析相同的边际IPCW方法；AUC置信区间直接读取
+1,000次配对个体bootstrap结果。只导出一张700 dpi TIFF。
+
+```{r setup, include=FALSE}
+library(survival)
+library(pec)
+library(ggplot2)
+library(ragg)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, error = FALSE)
+
+output_dir <- "D:/STUDY/LEACH_LC/validation/code/evaluation/main_analysis_R0p125"
+data_file <- "D:/STUDY/LEACH_LC/validation/code/evaluation/0924_risk_fusion_recal/0.125risk_fusion_recal.rds"
+result_file <- file.path(output_dir, "main_analysis_R0p125_results.rds")
+horizon <- 5
+fraction <- 0.125
+```
+
+## 读取并核对数据
+
+所有模型评价同一验证人群，保留原始完整随访用于删失权重估计。
+不重新拟合模型或重校准参数，不重新计算bootstrap。
+
+```{r read-data}
+analysis <- readRDS(result_file)
+d <- as.data.frame(readRDS(data_file))
+model_labels <- c("LEACH-LC", "LLPv3", "JPHC", "LLPincidence", "PLCOall2014", "OWL", "LCRS")
+display_labels <- c("LEACH-LC", "LLPv3", "JPHC", "LLPi", "PLCOall2014", "OWL", "LCRS")
+models <- unname(analysis$metadata$model_fields[model_labels])
+input_md5 <- tools::md5sum(c(data_file, result_file))
+stopifnot(analysis$metadata$fraction == fraction, analysis$metadata$horizon == horizon,
+          identical(analysis$metadata$bootstrap_repeats, 1000L),
+          dim(analysis$bootstrap)[3] == 1000L,
+          identical(unname(input_md5[data_file]), unname(analysis$metadata$input_md5[data_file])),
+          !anyNA(models), all(models %in% names(d)), all(d$split_group == "test"),
+          nrow(d) == analysis$data_summary$N,
+          sum(d$lung_cancer_5y) == analysis$data_summary$Events_5y)
+d <- d[c("follow_up_years", "event", "follow_up_5y", "lung_cancer_5y", models)]
+stopifnot(all(is.finite(as.matrix(d))), all(d$event %in% c(0, 1)),
+          all(d$follow_up_years > 0),
+          all(d$follow_up_5y == pmin(d$follow_up_years, horizon)),
+          all(d$lung_cancer_5y == (d$event == 1 & d$follow_up_years <= horizon)),
+          all(as.matrix(d[models]) > 0 & as.matrix(d[models]) < 1))
+auc_summary <- analysis$results[analysis$results$Metric == "AUC_5y", ]
+auc_summary <- auc_summary[match(model_labels, auc_summary$Model), ]
+stopifnot(identical(auc_summary$Field, models),
+          all(is.finite(as.matrix(auc_summary[c("Estimate", "Lower_95", "Upper_95")]))))
+```
+
+## 计算ROC坐标
+
+病例定义为5年内诊断肺癌，对照定义为随访超过5年。
+5年前删失者通过边际删失权重处理，不作为已知非病例。
+同风险值共用一个阈值，不随机拆分。阈值间采用直线段连接，
+其梯形面积与主分析AUC一致。绘图仅删除水平或竖直线段上的冗余顶点。
+
+```{r roc-coordinates}
+d <- d[order(d$follow_up_years), ]
+t <- d$follow_up_years
+o <- d$event
+g <- pec::ipcw(Surv(t, o) ~ 1, data = data.frame(t, o), method = "marginal",
+               times = horizon, subjectTimes = t, subjectTimesLag = 1)
+cases <- ifelse(t <= horizon & o == 1, 1 / g$IPCW.subjectTimes, 0)
+controls <- ifelse(t > horizon, 1 / as.numeric(g$IPCW.times), 0)
+stopifnot(all(is.finite(cases)), all(is.finite(controls)),
+          all(cases >= 0), all(controls >= 0), sum(cases) > 0, sum(controls) > 0)
+
+curve_list <- diagnostic_list <- vector("list", length(models))
+for (j in seq_along(models)) {
+  risk <- d[[models[j]]]
+  index <- order(-risk)
+  ends <- !duplicated(risk[index], fromLast = TRUE)
+  tp <- c(0, cumsum(cases[index])[ends] / sum(cases))
+  fp <- c(0, cumsum(controls[index])[ends] / sum(controls))
+  curve_auc <- sum(diff(fp) * (head(tp, -1) + tail(tp, -1)) / 2)
+  stopifnot(all(diff(fp) >= 0), all(diff(tp) >= 0),
+            all(fp >= 0 & fp <= 1 + 1e-12), all(tp >= 0 & tp <= 1 + 1e-12),
+            abs(tail(fp, 1) - 1) < 1e-12, abs(tail(tp, 1) - 1) < 1e-12,
+            abs(curve_auc - auc_summary$Estimate[j]) < 1e-12)
+  full_vertices <- length(fp)
+  unique_adjacent <- c(TRUE, diff(fp) != 0 | diff(tp) != 0)
+  fp <- fp[unique_adjacent]
+  tp <- tp[unique_adjacent]
+  dx <- diff(fp)
+  dy <- diff(tp)
+  keep <- c(TRUE, !((head(dx, -1) == 0 & tail(dx, -1) == 0) |
+                    (head(dy, -1) == 0 & tail(dy, -1) == 0)), TRUE)
+  fp <- fp[keep]
+  tp <- tp[keep]
+  display_auc <- sum(diff(fp) * (head(tp, -1) + tail(tp, -1)) / 2)
+  stopifnot(abs(display_auc - curve_auc) < 1e-12)
+  curve_list[[j]] <- data.frame(Model = model_labels[j], Field = models[j],
+                                False_positive_rate = fp, Sensitivity = tp)
+  diagnostic_list[[j]] <- data.frame(Model = model_labels[j], Full_vertices = full_vertices,
+    Display_vertices = length(fp), Curve_AUC = curve_auc, Display_AUC = display_auc,
+    Main_AUC = auc_summary$Estimate[j])
+}
+roc_points <- do.call(rbind, curve_list)
+diagnostics <- do.call(rbind, diagnostic_list)
+stopifnot(all(roc_points$Sensitivity[roc_points$False_positive_rate >= .30] > .49))
+```
+
+## 图形
+
+坐标范围为0–1，横轴为1−特异度，纵轴为敏感度。
+右下方表格同时作为颜色图例，AUC及95%CI保留三位小数。
+采用Lancet配色，LEACH-LC为深红色（#AD002A）。
+灰色45°虚线表示无区分能力的参考线。
+
+```{r build-figure}
+colours <- setNames(c("#AD002A", "#00468B", "#42B540", "#925E9F",
+                     "#0099B4", "#FDAF91", "#1B1919"), model_labels)
+format_number <- function(x, digits = 3) {
+  gsub(".", "\u00b7", formatC(x, digits = digits, format = "f"), fixed = TRUE)
+}
+table_data <- data.frame(Model = model_labels, Label = display_labels,
+  Row_y = seq(.39, .075, length.out = 7),
+  AUC = format_number(auc_summary$Estimate),
+  CI = paste0(format_number(auc_summary$Lower_95), "\u2013", format_number(auc_summary$Upper_95)))
+base_points <- roc_points[roc_points$Model != "LEACH-LC", ]
+leach_points <- roc_points[roc_points$Model == "LEACH-LC", ]
+
+roc_figure <- ggplot() +
+  geom_abline(slope = 1, intercept = 0, colour = "#999999", linetype = "dashed", linewidth = .45) +
+  geom_path(data = base_points, aes(False_positive_rate, Sensitivity, colour = Model, group = Model),
+            linewidth = .65, lineend = "round") +
+  geom_path(data = leach_points, aes(False_positive_rate, Sensitivity, colour = Model),
+            linewidth = .95, lineend = "round") +
+  annotate("rect", xmin = .30, xmax = .985, ymin = .04, ymax = .475,
+           fill = "white", colour = NA) +
+  annotate("text", x = c(.49, .68, .86), y = .445,
+           label = c("Model", "AUC", "95% CI"), fontface = "bold", family = "Arial", size = 3.5) +
+  annotate("segment", x = c(.605, .755), xend = c(.605, .755),
+           y = .415, yend = .055, colour = "#B3B3B3", linewidth = .25) +
+  geom_segment(data = table_data, aes(x = .32, xend = .38, y = Row_y, yend = Row_y, colour = Model),
+                linewidth = .85) +
+  geom_text(data = table_data, aes(x = .40, y = Row_y, label = Label),
+             hjust = 0, family = "Arial", size = 3.4) +
+  geom_text(data = table_data, aes(x = .68, y = Row_y, label = AUC),
+             family = "Arial", size = 3.4) +
+  geom_text(data = table_data, aes(x = .86, y = Row_y, label = CI),
+             family = "Arial", size = 3.4) +
+  scale_colour_manual(values = colours, guide = "none") +
+  scale_x_continuous(breaks = seq(0, 1, .25), labels = function(x) format_number(x, 2)) +
+  scale_y_continuous(breaks = seq(0, 1, .25), labels = function(x) format_number(x, 2)) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1), expand = FALSE, clip = "off") +
+  labs(x = "1 \u2212 Specificity", y = "Sensitivity") +
+  theme_classic(base_size = 11, base_family = "Arial") +
+  theme(axis.text = element_text(size = 10.5, colour = "black"),
+        axis.text.x = element_text(hjust = .5),
+        axis.title = element_text(size = 12, face = "bold"),
+        axis.title.x = element_text(hjust = .5, margin = margin(t = 6)),
+        axis.title.y = element_text(margin = margin(r = 6)),
+        axis.line = element_line(linewidth = .5), axis.ticks = element_line(linewidth = .4),
+        plot.margin = margin(8, 18, 8, 8))
+```
+
+## 导出
+
+代码、TIFF和绘图RDS直接保存在本目录。
+原始预测、主分析结果和校准图保持原样。
+
+```{r export}
+agg_tiff(file.path(output_dir, "fig_roc_R0p125_700dpi.tiff"),
+         width = 170, height = 170, units = "mm", res = 700,
+         compression = "lzw", background = "white")
+tryCatch(print(roc_figure), finally = dev.off())
+saveRDS(list(roc_points = roc_points, auc_summary = auc_summary,
+  diagnostics = diagnostics,
+  metadata = list(fraction = fraction, horizon = horizon,
+    model_fields = setNames(models, model_labels), input_md5 = input_md5,
+    N = nrow(d), Events_5y = sum(d$lung_cancer_5y),
+    roc = "Cumulative/dynamic 5-year ROC with shared marginal IPCW from full follow-up; tied risk thresholds combined",
+    line = "Straight segments between empirical ROC vertices; redundant horizontal/vertical vertices removed with unchanged trapezoidal area",
+    bootstrap_repeats = analysis$metadata$bootstrap_repeats,
+    auc_ci = "Percentile 95% CI from 1,000 paired participant-level bootstrap resamples",
+    auc_display_digits = 3L,
+    palette = "Lancet lanonc; LEACH-LC dark red #AD002A",
+    colours = colours, created = Sys.time(), session = sessionInfo())),
+  file.path(output_dir, "roc_R0p125_results.rds"))
+print(auc_summary[c("Model", "Estimate", "Lower_95", "Upper_95")])
+print(diagnostics)
+```
+
+图注：**Figure X. Five-year time-dependent ROC curves of LEACH-LC and six
+recalibrated lung cancer risk models in the validation cohort.** Curves were
+estimated using a shared marginal inverse probability of censoring weighting
+method. The diagonal dashed line indicates chance discrimination. The inset
+table reports AUC estimates and percentile 95% confidence intervals from
+1,000 paired participant-level bootstrap resamples. LEACH-LC uses R=0.125;
+the six comparator models use their existing recalibrated predictions.
