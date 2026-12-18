@@ -1,0 +1,570 @@
+---
+title: "LEACH-LC验证集：性别和吸烟状态亚组分析"
+output: html_document
+params:
+  recalculate: false
+  resume: true
+  bootstrap_repeats: 1000
+  workers: 8
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+R固定为0.125。七个模型的区分度和校准度在同一份结果中报告。
+性别分为Men和Women，吸烟状态分为Ever smokers和Never smokers，
+分别分组，不做性别与吸烟状态的交叉分组。
+沿用已有预测，不在亚组内重训风险模型或重拟合训练集重校准参数。
+每个亚组默认执行1000次配对个体bootstrap，可增大次数；报告五项指标的95%CI、
+AUC和C指数的配对模型比较，以及每组成功抽样次数。
+
+```{r setup, include=FALSE}
+library(survival)
+library(parallel)
+library(openxlsx)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, error = FALSE)
+
+# 固定输入与输出路径；主分析文件仅提供模型字段及分析设定。
+output_dir <- "D:/STUDY/LEACH_LC/validation/code/evaluation/main_analysis_R0p125"
+data_file <- "D:/STUDY/LEACH_LC/validation/code/evaluation/0924_risk_fusion_recal/0.125risk_fusion_recal.rds"
+main_file <- file.path(output_dir, "main_analysis_R0p125_results.rds")
+analysis_file <- file.path(output_dir, "subgroup_analysis_R0p125.Rmd")
+result_file <- file.path(output_dir, "subgroup_analysis_R0p125_results.rds")
+table_file <- file.path(output_dir, "subgroup_analysis_R0p125_tables.xlsx")
+diagnostic_file <- file.path(output_dir, "subgroup_analysis_R0p125_bootstrap_diagnostics.rds")
+horizon <- 5
+fraction <- 0.125
+seed <- 20261003L
+# workers = 1 为串行；大样本下增加进程数也会增加内存占用。
+boot_repeats <- as.integer(params$bootstrap_repeats)
+workers <- as.integer(params$workers)
+stopifnot(length(boot_repeats) == 1L, !is.na(boot_repeats), boot_repeats >= 1000L,
+          length(workers) == 1L, !is.na(workers), workers >= 1L)
+model_labels <- c("LEACH-LC", "LLPv3", "JPHC", "LLPincidence", "PLCOall2014", "OWL", "LCRS")
+display_labels <- setNames(c("LEACH-LC", "LLPv3", "JPHC", "LLPi", "PLCOall2014", "OWL", "LCRS"), model_labels)
+metrics <- c("AUC_5y", "C_index_5y", "E_O", "Calibration_slope", "ICI")
+subgroup_labels <- c("Men", "Women", "Ever smokers", "Never smokers")
+dimensions <- c("Sex", "Sex", "Smoking status", "Smoking status")
+```
+
+## 读取数据与建立亚组
+
+gender=0为男性、1为女性；smoking_status=0为从不吸烟，
+1和2分别为既往吸烟、当前吸烟，合并为曾吸烟。
+定义与data_preparation/filter.R中的既有编码一致。
+七个模型使用同一批亚组人员，任何字段缺失均停止运行。
+
+```{r read-data}
+main <- readRDS(main_file)
+d <- as.data.frame(readRDS(data_file))
+models <- unname(main$metadata$model_fields[model_labels])
+outcomes <- c("follow_up_years", "event", "follow_up_5y", "lung_cancer_5y")
+required <- c("idcard", "gender", "smoking_status", "split_group", outcomes, models)
+# 只检查本次分析使用的字段、人员唯一性及验证集标记。
+stopifnot(all(required %in% names(d)), !anyNA(models),
+          main$metadata$fraction == fraction, main$metadata$horizon == horizon,
+          !anyNA(d$idcard), !anyDuplicated(d$idcard),
+          all(d$split_group == "test"))
+d <- d[c("gender", "smoking_status", outcomes, models)]
+# 两种随访时间对应同一结局定义；风险需在 (0, 1) 内才能作 cloglog 变换。
+stopifnot(all(is.finite(as.matrix(d))), all(d$gender %in% c(0, 1)),
+          all(d$smoking_status %in% c(0, 1, 2)), all(d$event %in% c(0, 1)),
+          all(d$follow_up_years > 0),
+          all(d$follow_up_5y == pmin(d$follow_up_years, horizon)),
+          all(d$lung_cancer_5y == (d$event == 1 & d$follow_up_years <= horizon)),
+          all(as.matrix(d[models]) > 0 & as.matrix(d[models]) < 1))
+masks <- list(d$gender == 0, d$gender == 1,
+              d$smoking_status %in% c(1, 2), d$smoking_status == 0)
+subgroup_data <- setNames(lapply(masks, function(index) d[index, c(outcomes, models)]), subgroup_labels)
+subgroup_summary <- data.frame(Dimension = dimensions, Subgroup = subgroup_labels,
+  N = vapply(subgroup_data, nrow, integer(1)),
+  Events_5y = vapply(subgroup_data, function(z) sum(z$lung_cancer_5y), numeric(1)),
+  Events_full_followup = vapply(subgroup_data, function(z) sum(z$event), numeric(1)),
+  Followup_beyond_5y = vapply(subgroup_data, function(z) sum(z$follow_up_years > horizon), integer(1)),
+  row.names = NULL)
+stopifnot(all(subgroup_summary$Events_5y > 0), all(subgroup_summary$Followup_beyond_5y > 0))
+
+# 文件指纹和统计设定用于判断已有结果能否复用，不再回溯原始 RData。
+config <- list(input_md5 = tools::md5sum(c(data_file, main_file)),
+  analysis_md5 = unname(tools::md5sum(analysis_file)), fraction = fraction,
+  horizon = horizon, model_fields = setNames(models, model_labels), seed = seed,
+  package_versions = setNames(vapply(c("survival", "pec", "rms"),
+    function(package) as.character(packageVersion(package)), character(1)), c("survival", "pec", "rms")),
+  bootstrap_repeats = boot_repeats, subgroup_definitions = c("gender=0", "gender=1",
+    "smoking_status in {1,2}", "smoking_status=0"), subgroup_labels = subgroup_labels,
+  grouping = "Five equal-sized rank groups; shared random tie key independent of outcomes",
+  ci = "paired within-subgroup individual bootstrap percentile 95% CI",
+  fit_policy = "default Cox; warning-only retry eps=1e-11; verify eps=1e-12; metricwise CI")
+knitr::kable(subgroup_summary)
+```
+
+## 区分度与校准度
+
+每个亚组单独估计边际删失曲线，亚组内七个模型共用该曲线。
+AUC为5年累计/动态IPCW AUC，C指数为5年截断Harrell's C。
+E/O为平均预测风险除以按组人数加权的五组KM五年风险。
+
+E/O统一采用严格五个rank-based quintiles。同风险者按独立于结局的
+共享随机次序分配，不合并风险组。人数相差最多1人。
+这与总体主分析按分位切点分组的定义有所不同；亚组内部分模型切点重复，
+因此本次四个亚组和全部模型均采用上述统一规则。
+
+校准斜率为cloglog预测风险的Cox系数；ICI由三节点RCS-Cox辅助
+校准模型计算。辅助评价模型在每个亚组及每次bootstrap重新拟合。
+KM不使用extend=TRUE；若任何组缺少五年随访支持则记录为失败。
+
+```{r metric-functions}
+rank_quintiles <- function(risk, tie_key) {
+  # 按风险均分五组；同风险者用共同随机次序打散，余数依次分配。
+  n <- length(risk)
+  sizes <- rep(n %/% 5L, 5L)
+  sizes[seq_len(n %% 5L)] <- sizes[seq_len(n %% 5L)] + 1L
+  group <- integer(n)
+  group[order(risk, tie_key)] <- rep(1:5, times = sizes)
+  factor(group, levels = 1:5)
+}
+
+# 捕获单个计算步骤的问题；由调用处补充模型名和指标名。
+capture_step <- function(expr) {
+  warnings <- character()
+  value <- tryCatch(withCallingHandlers(force(expr), warning = function(w) {
+    warnings <<- c(warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }), error = identity)
+  list(value = if (inherits(value, "error")) NULL else value,
+       warnings = warnings, error = if (inherits(value, "error")) conditionMessage(value) else "")
+}
+
+calibrated_risk <- function(fit) {
+  stopifnot(all(is.finite(coef(fit))), all(is.finite(fit$linear.predictors)))
+  bh <- basehaz(fit, centered = TRUE)
+  h5 <- tail(bh$hazard[bh$time <= horizon], 1)
+  stopifnot(length(h5) == 1L, is.finite(h5), h5 > 0)
+  risk <- -expm1(-h5 * exp(fit$linear.predictors))
+  stopifnot(all(is.finite(risk)))
+  risk
+}
+
+fit_cox <- function(formula, data) {
+  fit <- capture_step(coxph(formula, data = data, x = TRUE))
+  if (nzchar(fit$error)) stop(fit$error, call. = FALSE)
+  if (!length(fit$warnings)) return(fit$value)
+  convergence <- "converged before|did not converge|ran out of iterations|coefficient may be infinite"
+  if (!all(grepl(convergence, fit$warnings, ignore.case = TRUE)))
+    stop(paste(fit$warnings, collapse = "; "), call. = FALSE)
+
+  # 只重试有收敛警告的拟合，数据、样条节点和模型公式完全相同。
+  # 同时检查更严格设置下的系数、loglik 和逐人校准概率，避免只把警告消音。
+  retries <- lapply(c(1e-11, 1e-12), function(eps) capture_step(
+    coxph(formula, data = data, x = TRUE,
+      control = coxph.control(eps = eps, iter.max = 100L,
+        toler.chol = if (eps == 1e-11) .Machine$double.eps^0.75 else 1e-14))))
+  problems <- unlist(lapply(retries, function(z) c(z$error, z$warnings)))
+  if (any(nzchar(problems)))
+    stop(paste(c(fit$warnings, problems[nzchar(problems)]), collapse = "; "), call. = FALSE)
+  a <- retries[[1]]$value
+  b <- retries[[2]]$value
+  stable <- max(abs(coef(a) - coef(b)) / (1 + abs(coef(b)))) <= 1e-6 &&
+    abs(tail(a$loglik, 1) - tail(b$loglik, 1)) <= 1e-7 &&
+    max(abs(calibrated_risk(a) - calibrated_risk(b))) <= 1e-8
+  if (!isTRUE(stable)) stop("Cox 重试后结果仍不稳定。", call. = FALSE)
+  attr(a, "retry_note") <- paste("Recovered with eps=1e-11; verified at eps=1e-12:",
+                                  paste(fit$warnings, collapse = "; "))
+  a
+}
+
+evaluate_all <- function(dat, tie_key, keep_groups = FALSE) {
+  index_time <- order(dat$follow_up_years)
+  dat <- dat[index_time, ]
+  tie_key <- tie_key[index_time]
+  t <- dat$follow_up_years
+  o <- dat$event
+  # 七个模型共用删失权重；IPCW 失败只影响 AUC。
+  weights <- capture_step({
+    g <- pec::ipcw(Surv(t, o) ~ 1, data = data.frame(t, o), method = "marginal",
+                   times = horizon, subjectTimes = t, subjectTimesLag = 1)
+    cases <- ifelse(t <= horizon & o == 1, 1 / g$IPCW.subjectTimes, 0)
+    controls <- ifelse(t > horizon, 1 / as.numeric(g$IPCW.times), 0)
+    stopifnot(all(is.finite(cases)), all(is.finite(controls)), sum(cases) > 0, sum(controls) > 0)
+    list(cases = cases, controls = controls)
+  })
+  y <- Surv(dat$follow_up_5y, dat$lung_cancer_5y)
+  out <- matrix(NA_real_, length(models), length(metrics), dimnames = list(models, metrics))
+  group_details <- vector("list", length(models))
+  warnings <- errors <- character()
+
+  # 每项指标单独捕获问题；失败只留下对应单元格的 NA。
+  calculate <- function(metric, expr) {
+    result <- capture_step(expr)
+    label <- paste0(model_labels[j], " [", metric, "]")
+    problem <- c(result$error, result$warnings)
+    problem <- problem[nzchar(problem)]
+    if (length(problem) || length(result$value) != 1L || !is.finite(result$value)) {
+      errors <<- c(errors, paste(label, paste(c(problem, "Invalid estimate"), collapse = "; ")))
+      return(invisible(NULL))
+    }
+    out[j, metric] <<- as.numeric(result$value)
+    note <- attr(result$value, "retry_note")
+    if (length(note)) warnings <<- c(warnings, paste(label, note))
+    invisible(NULL)
+  }
+
+  for (j in seq_along(models)) {
+    risk <- dat[[models[j]]]
+    z <- data.frame(time5 = dat$follow_up_5y, event5 = dat$lung_cancer_5y,
+      group = rank_quintiles(risk, tie_key),
+      lp = log(-log1p(-pmin(pmax(risk, 1e-8), 1 - 1e-8))))
+    calculate("AUC_5y", {
+      if (nzchar(weights$error) || length(weights$warnings))
+        stop(paste(c(weights$error, weights$warnings), collapse = "; "))
+      index <- order(-risk)
+      ends <- !duplicated(risk[index], fromLast = TRUE)
+      tp <- c(0, cumsum(weights$value$cases[index])[ends] / sum(weights$value$cases))
+      fp <- c(0, cumsum(weights$value$controls[index])[ends] / sum(weights$value$controls))
+      sum(diff(fp) * (head(tp, -1) + tail(tp, -1)) / 2)
+    })
+    calculate("C_index_5y", concordancefit(y, risk, reverse = TRUE, timewt = "n", std.err = FALSE)$concordance)
+    calculate("E_O", {
+      km <- summary(survfit(Surv(time5, event5) ~ group, data = z, conf.int = FALSE), times = horizon)
+      group_n <- as.numeric(table(z$group))
+      stopifnot(length(km$surv) == 5L, all(km$n.risk > 0), all(is.finite(km$surv)))
+      observed <- weighted.mean(1 - km$surv, group_n)
+      stopifnot(observed > 0)
+      if (keep_groups) group_details[[j]] <- data.frame(Model = model_labels[j], Field = models[j],
+        Group = 1:5, N = group_n, Events_5y = as.numeric(tapply(z$event5, z$group, sum)),
+        At_risk_5y = km$n.risk, Mean_predicted = as.numeric(tapply(risk, z$group, mean)),
+        KM_risk_5y = 1 - km$surv, Minimum_risk = as.numeric(tapply(risk, z$group, min)),
+        Maximum_risk = as.numeric(tapply(risk, z$group, max)))
+      mean(risk) / observed
+    })
+    calculate("Calibration_slope", {
+      fit <- fit_cox(Surv(time5, event5) ~ lp, data = z)
+      value <- unname(coef(fit)[1])
+      attr(value, "retry_note") <- attr(fit, "retry_note")
+      value
+    })
+    calculate("ICI", {
+      basis <- rms::rcs(z$lp, 3)
+      knots <- attr(basis, "parms")
+      stopifnot(length(knots) == 3L, length(unique(knots)) == 3L)
+      z$rcs_lp <- basis
+      fit <- fit_cox(Surv(time5, event5) ~ rcs_lp, data = z)
+      value <- mean(abs(risk - calibrated_risk(fit)))
+      if (keep_groups && !is.null(group_details[[j]]))
+        group_details[[j]][paste0("RCS_knot_", 1:3)] <- as.list(knots)
+      attr(value, "retry_note") <- attr(fit, "retry_note")
+      value
+    })
+  }
+  list(metrics = out, groups = if (keep_groups) do.call(rbind, group_details) else NULL,
+       warnings = warnings, error = paste(errors, collapse = "; "))
+}
+
+capture_evaluation <- function(dat, tie_key, keep_groups = FALSE) {
+  result <- capture_step(evaluate_all(dat, tie_key, keep_groups))
+  if (is.null(result$value)) return(result)
+  list(value = result$value, warnings = c(result$warnings, result$value$warnings),
+       error = result$value$error)
+}
+
+estimate_points <- function() {
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  points <- group_details <- vector("list", length(subgroup_labels))
+  for (s in seq_along(subgroup_labels)) {
+    cat(sprintf("Point estimates: %s (%d/%d)\n", subgroup_labels[s], s,
+                length(subgroup_labels)), file = stderr())
+    set.seed(seed + 1000L + s)
+    z <- subgroup_data[[s]]
+    result <- capture_evaluation(z, sample.int(nrow(z)), keep_groups = TRUE)
+    if (is.null(result$value) || any(!is.finite(result$value$metrics)))
+      stop(paste(subgroup_labels[s], result$error, paste(result$warnings, collapse = "; ")), call. = FALSE)
+    points[[s]] <- result$value$metrics
+    group_details[[s]] <- cbind(Dimension = dimensions[s], Subgroup = subgroup_labels[s], result$value$groups)
+  }
+  names(points) <- subgroup_labels
+  list(point = points, groups = do.call(rbind, group_details))
+}
+```
+
+## 配对bootstrap及模型比较
+
+每个亚组分别按个体有放回抽样，保留该亚组人数，七个模型共用同一
+抽样和tie key。每次重新估计亚组内删失权重、风险分组和辅助校准模型。
+默认每个亚组正式抽样1000次，四个亚组合计4000次。
+每个任务使用独立保存的seed，结果不随worker数变化。
+`workers`控制并行进程数，设为1可串行运行。每批任务完成后在控制台显示
+进度条、完成次数、百分比、耗时及预计剩余时间；预计时间会随亚组样本量变化。
+
+每项指标分别判断抽样是否完整：只有该模型、该指标的1000次均有效，才计算其CI。
+某项指标失败时保留其他结果，并在表格中注明有效次数和未计算CI的原因，不补抽新seed。
+Cox收敛警告只触发原样本、原公式的数值重试，重试记录保存在诊断表。
+仅对AUC和C指数计算LEACH-LC减去六个基模型的配对差值，
+P值使用配对差值bootstrap标准误的双侧Wald检验，
+每个亚组、每个指标的六项比较分别作Holm校正。
+这些检验不用于判断性别或吸烟状态的交互效应。
+
+```{r bootstrap-functions}
+bootstrap_once <- function(task) {
+  # 独立 seed 保证进程数或任务调度变化时，抽样结果仍可复现。
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  set.seed(task$Seed)
+  z <- subgroup_data[[task$Subgroup]]
+  index <- sample.int(nrow(z), nrow(z), replace = TRUE)
+  # 七个模型共用抽样和排序次序；重复抽到的个体仍占不同位置。
+  tie_key <- sample.int(nrow(z))
+  result <- capture_evaluation(z[index, ], tie_key)
+  list(metrics = if (is.null(result$value)) NULL else result$value$metrics,
+       warnings = result$warnings, error = result$error)
+}
+
+run_bootstrap <- function(tasks) {
+  total <- length(tasks)
+  if (!total) return(list())
+  n_workers <- min(workers, total)
+  cat(sprintf("Bootstrap: 0/%d | workers = %d\n", total, n_workers), file = stderr())
+  cluster <- NULL
+  if (n_workers > 1L) {
+    cluster <- makePSOCKcluster(n_workers)
+    on.exit(stopCluster(cluster), add = TRUE)
+    invisible(clusterEvalQ(cluster, {
+      library(survival)
+      loadNamespace("pec")
+      loadNamespace("rms")
+      NULL
+    }))
+    clusterExport(cluster, c("subgroup_data", "models", "model_labels", "metrics", "horizon",
+      "rank_quintiles", "capture_step", "calibrated_risk", "fit_cox",
+      "evaluate_all", "capture_evaluation", "bootstrap_once"), envir = environment())
+  }
+
+  # 小批量调度兼顾负载分配与进度更新；结果始终存回原任务位置。
+  samples <- vector("list", total)
+  started <- proc.time()[["elapsed"]]
+  batch_size <- 2L * n_workers
+  for (first in seq.int(1L, total, by = batch_size)) {
+    index <- seq.int(first, min(first + batch_size - 1L, total))
+    samples[index] <- if (is.null(cluster)) lapply(tasks[index], bootstrap_once) else
+      parLapplyLB(cluster, tasks[index], bootstrap_once)
+    done <- max(index)
+    elapsed <- (proc.time()[["elapsed"]] - started) / 60
+    remaining <- elapsed * (total - done) / done
+    # stderr 在逐块运行和 Knit 时均可显示，不受 chunk 的 message=FALSE 影响。
+    cat(sprintf("\rBootstrap [%-20s] %d/%d (%5.1f%%) | elapsed %7.1f min | ETA ~ %7.1f min",
+      strrep("=", floor(20 * done / total)), done, total, 100 * done / total,
+      elapsed, remaining), file = stderr())
+    flush.console()
+  }
+  cat("\n", file = stderr())
+  samples
+}
+
+# 每一行对应一个模型或一项配对比较；有缺失的行保留有效次数，不计算CI。
+summarize_draws <- function(b) {
+  n <- rowSums(is.finite(b))
+  values <- t(apply(b, 1, function(x) {
+    if (any(!is.finite(x))) return(rep(NA_real_, 3))
+    c(quantile(x, c(.025, .975), names = FALSE), sd(x))
+  }))
+  data.frame(Lower_95 = values[, 1], Upper_95 = values[, 2], Bootstrap_SE = values[, 3],
+    Valid_bootstrap = n, Failed_bootstrap = ncol(b) - n,
+    Status = ifelse(n == ncol(b), "Complete", "Incomplete: CI withheld"), row.names = NULL)
+}
+
+read_checkpoint <- function(seeds) {
+  if (isTRUE(params$recalculate) || !isTRUE(params$resume) || !file.exists(diagnostic_file)) return(NULL)
+  saved <- readRDS(diagnostic_file)
+  # 允许从已核验的旧版迁移；其余版本必须与当前代码完全匹配。
+  legacy <- identical(saved$config$analysis_md5, "4ee7f2b60e87ea35cb4707b1d51acb53") &&
+    is.null(saved$config$fit_policy)
+  fields <- setdiff(names(config), c("analysis_md5", "fit_policy"))
+  compatible <- identical(saved$config[fields], config[fields]) &&
+    (legacy || identical(saved$config, config))
+  expected_dim <- c(length(models), length(metrics), boot_repeats, length(subgroup_labels))
+  if (!compatible || !identical(saved$seeds, seeds) || !identical(dim(saved$bootstrap), expected_dim))
+    stop("保存的抽样与当前输入或设定不一致；如需全部重算，设置 recalculate=true。", call. = FALSE)
+  saved
+}
+
+run_analysis <- function() {
+  started <- Sys.time()
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  set.seed(seed)
+  seeds <- matrix(sample.int(.Machine$integer.max, boot_repeats * length(subgroup_labels)),
+    nrow = boot_repeats, dimnames = list(NULL, subgroup_labels))
+  tasks <- lapply(seq_along(seeds), function(i) list(
+    Subgroup = ((i - 1L) %/% boot_repeats) + 1L,
+    Replicate = ((i - 1L) %% boot_repeats) + 1L, Seed = seeds[i]))
+  saved <- read_checkpoint(seeds)
+  point_results <- if (is.null(saved)) estimate_points() else saved$point
+  draws <- if (is.null(saved)) array(NA_real_,
+    c(length(models), length(metrics), boot_repeats, length(subgroup_labels)),
+    dimnames = list(models, metrics, NULL, subgroup_labels)) else saved$bootstrap
+  diagnostics <- if (is.null(saved)) data.frame(
+    Subgroup = rep(subgroup_labels, each = boot_repeats),
+    Replicate = rep(seq_len(boot_repeats), length(subgroup_labels)), Seed = as.vector(seeds),
+    Success = FALSE, Error = "", Warning = "") else saved$diagnostics
+  pending <- which(vapply(tasks, function(task)
+    any(!is.finite(draws[, , task$Replicate, task$Subgroup])), logical(1)))
+  # 旧版将任何warning视为失败；即使数值有限，这些旧任务也需要重试。
+  if (!is.null(saved) && is.null(saved$config$fit_policy))
+    pending <- sort(unique(c(pending, which(!diagnostics$Success | nzchar(diagnostics$Warning)))))
+  reused <- length(tasks) - length(pending)
+  cat(sprintf("Bootstrap: reuse %d completed draws; run %d draws with original seeds.\n",
+              reused, length(pending)), file = stderr())
+  samples <- run_bootstrap(tasks[pending])
+  for (k in seq_along(pending)) {
+    i <- pending[k]
+    task <- tasks[[i]]
+    result <- samples[[k]]
+    draws[, , task$Replicate, task$Subgroup] <- if (is.null(result$metrics)) NA_real_ else result$metrics
+    diagnostics$Success[i] <- all(is.finite(draws[, , task$Replicate, task$Subgroup]))
+    diagnostics$Error[i] <- result$error
+    diagnostics$Warning[i] <- paste(result$warnings, collapse = "; ")
+  }
+  bootstrap_summary <- do.call(rbind, lapply(subgroup_labels, function(label) {
+    z <- diagnostics[diagnostics$Subgroup == label, ]
+    data.frame(Subgroup = label, Requested = boot_repeats, Completed = nrow(z),
+      Successful = sum(z$Success), Failed = sum(!z$Success),
+      With_warning = sum(nzchar(z$Warning)), row.names = NULL)
+  }))
+  # 无论是否存在局部失败，都先保存抽样；正常结果可以导出，后续可继续修复缺失。
+  saveRDS(list(config = config, point = point_results, bootstrap = draws,
+    seeds = seeds, bootstrap_summary = bootstrap_summary, diagnostics = diagnostics), diagnostic_file)
+  results <- comparisons <- list()
+  for (s in seq_along(subgroup_labels)) {
+    for (metric in metrics) {
+      summary <- summarize_draws(draws[, metric, , s])
+      results[[length(results) + 1L]] <- data.frame(Dimension = dimensions[s], Subgroup = subgroup_labels[s],
+        Model = model_labels, Field = models, Metric = metric,
+        N = subgroup_summary$N[s], Events_5y = subgroup_summary$Events_5y[s],
+        Estimate = point_results$point[[s]][, metric], summary, row.names = NULL)
+    }
+    for (metric in c("AUC_5y", "C_index_5y")) {
+      delta <- point_results$point[[s]][models[1], metric] - point_results$point[[s]][models[-1], metric]
+      # 同一次抽样内相减；两模型任一缺失时，该配对差值也为缺失。
+      b <- draws[rep(models[1], length(models) - 1L), metric, , s] - draws[models[-1], metric, , s]
+      summary <- summarize_draws(b)
+      p <- rep(NA_real_, length(delta))
+      valid <- is.finite(summary$Bootstrap_SE) & summary$Bootstrap_SE > 0
+      p[valid] <- 2 * pnorm(-abs(delta[valid] / summary$Bootstrap_SE[valid]))
+      summary$Status[is.finite(summary$Bootstrap_SE) & summary$Bootstrap_SE == 0] <- "Zero SE: P withheld"
+      comparisons[[length(comparisons) + 1L]] <- data.frame(Dimension = dimensions[s], Subgroup = subgroup_labels[s],
+        Comparator = model_labels[-1], Metric = metric, Difference = delta, summary,
+        P_Wald = p, P_Holm = p.adjust(p, method = "holm", n = length(models) - 1L), row.names = NULL)
+    }
+  }
+  if (any(!is.finite(draws))) cat("部分指标仍有无效抽样：仅这些指标的CI留空，详见 Status 和诊断表。\n", file = stderr())
+  list(results = do.call(rbind, results), comparisons = do.call(rbind, comparisons), point = point_results$point,
+    grouping = point_results$groups, bootstrap = draws, seeds = seeds,
+    subgroup_summary = subgroup_summary, bootstrap_summary = bootstrap_summary,
+    bootstrap_diagnostics = diagnostics,
+    metadata = list(config = config, workers = workers, reused_draws = reused,
+      recalculated_draws = length(pending), started = started, finished = Sys.time(),
+      ici_display_unit = 1e-5, ci = config$ci,
+      comparison = "Two-sided Wald using paired bootstrap difference SE; six-comparison Holm per subgroup and metric",
+      session = sessionInfo()))
+}
+```
+
+## 运行或复用结果
+
+默认 `resume=true`：读取兼容的诊断文件，保留成功抽样，仅按原seed重算未完成的任务。
+当前已有3991次成功抽样时，只需重算9次。已有完整结果且配置一致时直接复用。
+`recalculate=true` 会从头重算；日常恢复运行请保持 `recalculate=false`。
+若结果仍有缺失，重新运行会继续处理这些任务。
+
+```{r run-analysis}
+if (!params$recalculate && file.exists(result_file)) {
+  analysis <- readRDS(result_file)
+  if (!identical(analysis$metadata$config, config))
+    stop("已有亚组结果与当前数据或代码不同；请设置recalculate=true重新运行。", call. = FALSE)
+  if (isTRUE(params$resume) && any(!is.finite(analysis$bootstrap))) {
+    analysis <- run_analysis()
+    saveRDS(analysis, result_file)
+  }
+} else {
+  analysis <- run_analysis()
+  saveRDS(analysis, result_file)
+}
+```
+
+## Bootstrap完成情况与配对区分度比较
+
+下表报告每个亚组实际完成的抽样次数。`With_warning`包含已经成功重试的历史警告，
+`Failed`表示仍存在缺失指标的任务数。各项指标的有效次数以数值结果表为准。
+配对差值为LEACH-LC减去比较模型，
+正值表示LEACH-LC的区分度更高。差值95%CI使用配对bootstrap百分位法；
+P值沿用双侧Wald检验，并在每个亚组、每项指标内进行六项Holm校正。
+
+```{r bootstrap-results}
+knitr::kable(analysis$bootstrap_summary)
+paired_display <- analysis$comparisons
+paired_display$Comparator <- unname(display_labels[paired_display$Comparator])
+paired_display$`Difference (95% CI)` <- vapply(seq_len(nrow(paired_display)), function(i) {
+  z <- paired_display[i, ]
+  x <- formatC(c(z$Difference, z$Lower_95, z$Upper_95), digits = 4L, format = "f")
+  if (!all(is.finite(c(z$Lower_95, z$Upper_95))))
+    return(paste0(x[1], " (CI unavailable; ", z$Valid_bootstrap, "/", boot_repeats, " valid)"))
+  paste0(x[1], " (", x[2], "–", x[3], ")")
+}, character(1))
+paired_display$P_Wald <- format.pval(paired_display$P_Wald, digits = 3L, eps = .001)
+paired_display$P_Holm <- format.pval(paired_display$P_Holm, digits = 3L, eps = .001)
+knitr::kable(paired_display[c("Dimension", "Subgroup", "Comparator", "Metric",
+  "Difference (95% CI)", "P_Wald", "P_Holm", "Valid_bootstrap", "Status")])
+```
+
+## 区分度与校准度合并表
+
+每个亚组每个模型一行，合并五项指标及95%CI。
+AUC、C指数保留4位小数，E/O和斜率保留3位小数。
+ICI在可读表中以10⁻⁵为单位显示，原始数值表和RDS仍保存概率单位。
+未进行模型间正式校准差异或亚组交互检验。
+
+```{r export-tables}
+format_ci <- function(z, metric) {
+  # 仅在展示时缩放 ICI；数值结果及 RDS 中仍为概率单位。
+  scale <- if (metric == "ICI") 1e5 else 1
+  digits <- if (metric %in% c("AUC_5y", "C_index_5y")) 4L else if (metric == "ICI") 1L else 3L
+  x <- formatC(c(z$Estimate, z$Lower_95, z$Upper_95) * scale, digits = digits, format = "f")
+  if (!all(is.finite(c(z$Lower_95, z$Upper_95))))
+    return(paste0(x[1], " (CI unavailable; ", z$Valid_bootstrap, "/", boot_repeats, " valid)"))
+  paste0(x[1], " (", x[2], "–", x[3], ")")
+}
+performance <- do.call(rbind, lapply(seq_along(subgroup_labels), function(s) {
+  tab <- data.frame(Dimension = dimensions[s], Subgroup = subgroup_labels[s],
+    Model = unname(display_labels[model_labels]), N = subgroup_summary$N[s],
+    Events_5y = subgroup_summary$Events_5y[s], check.names = FALSE)
+  labels <- c("AUC_5y (95% CI)", "C-index_5y (95% CI)", "E/O (95% CI)",
+              "Calibration slope (95% CI)", "ICI x 10^-5 (95% CI)")
+  for (j in seq_along(metrics)) {
+    z <- analysis$results[analysis$results$Subgroup == subgroup_labels[s] & analysis$results$Metric == metrics[j], ]
+    z <- z[match(model_labels, z$Model), ]
+    tab[[labels[j]]] <- vapply(seq_len(nrow(z)), function(i) format_ci(z[i, ], metrics[j]), character(1))
+  }
+  tab
+}))
+sheets <- list(Subgroups = analysis$subgroup_summary, Performance = performance,
+  Estimates_numeric = analysis$results, Paired_discrimination = analysis$comparisons,
+  Risk_groups = analysis$grouping, Bootstrap_summary = analysis$bootstrap_summary,
+  Bootstrap_diagnostics = analysis$bootstrap_diagnostics)
+# 同一套样式用于全部工作表，原始数值与可读表分别保存。
+wb <- createWorkbook()
+header_style <- createStyle(textDecoration = "bold", fgFill = "#E8EDF2", wrapText = TRUE)
+for (name in names(sheets)) {
+  addWorksheet(wb, name)
+  writeData(wb, name, sheets[[name]])
+  addStyle(wb, name, header_style,
+           rows = 1, cols = seq_len(ncol(sheets[[name]])), gridExpand = TRUE)
+  setColWidths(wb, name, cols = seq_len(ncol(sheets[[name]])), widths = 20)
+  freezePane(wb, name, firstRow = TRUE)
+}
+setColWidths(wb, "Performance", cols = 6:10, widths = 29)
+setRowHeights(wb, "Performance", rows = 1, heights = 35)
+addStyle(wb, "Paired_discrimination", createStyle(numFmt = "0.00E+00"),
+         rows = 2:(nrow(analysis$comparisons) + 1L),
+         cols = match(c("P_Wald", "P_Holm"), names(analysis$comparisons)), gridExpand = TRUE)
+wb$worksheets_rels <- lapply(wb$worksheets_rels, function(x)
+  x[!grepl("relationships/(drawing|vmlDrawing)", x)])
+saveWorkbook(wb, table_file, overwrite = TRUE)
+knitr::kable(performance)
+```
