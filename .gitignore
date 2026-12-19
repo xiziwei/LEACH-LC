@@ -1,0 +1,23 @@
+# Local research work products remain outside version control.
+*
+!*/
+!*.R
+!*.Rmd
+!*.cpp
+!*.ps1
+!*.py
+!README.md
+!SOURCE_INDEX.csv
+!10_cost_effectiveness/support/file_map.csv
+!RUNNING.md
+!.gitattributes
+!.gitignore
+.Rproj.user/
+__pycache__/
+cpp_cache/
+rcpp/
+data/
+01_data/
+results/
+draws/
+outputs/
