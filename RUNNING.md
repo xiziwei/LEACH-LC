@@ -1,44 +1,73 @@
-# Running the study analyses
+# Running the core analyses
 
-[Study overview](README.md) · [Source index](SOURCE_INDEX.csv)
+[Overview](README.md) · [Source checksums](SOURCE_INDEX.csv)
 
-## Prepare a working directory
+## Inputs
 
-Use Python 3.9 or later with the standard library. Run the commands below from the repository root. The first command checks the study files without writing anything. The second creates a separate directory and verifies each copy. Choose a new destination. On Windows, use a short path such as `D:/LC-work` for tools that limit path lengths.
+Use a private working directory. The original analysis used R 4.5.1. Each cohort had 388,858 participants. Prepare two R data frames saved as `leach/train_data_new.rds` (reference) and `leach/test_data_new.rds` (validation) under the working directory.
 
-```sh
-python prepare_workspace.py
-python prepare_workspace.py --output ../LEACH-LC-work
-```
+| Fields | Expected content |
+|:--|:--|
+| `idcard`, `split_group` | A unique study key and the label `train` or `test`. The two cohorts must have disjoint keys. A pseudonymous key is sufficient. |
+| `llpv3_5y`, `llpi_5y`, `plcoall2014_5y`, `owl_5y`, `jphc_5y`, `lcrs_5y` | Six five-year probabilities on the 0–1 scale. |
+| `smoking_status` | Zero denotes never smoking. Nonzero values denote ever smoking. |
+| `setup_time`, `fup_end` | Entry and end of follow-up as dates. |
+| `follow_up_years`, `event` | Observed follow-up in years and a binary lung cancer indicator. |
+| `follow_up_5y`, `lung_cancer_5y` | Follow-up truncated at five years and a binary indicator of diagnosis by that time. |
 
-The numbered folders are for reading. Work in the restored tree because several scripts locate companion files by their original names, extract named notebook chunks or compare file hashes. The index records both paths. File verification checks the shared source files. It does not execute statistical analyses.
+Install the packages imported by the scripts in an isolated R library. The fusion scripts load survival, foreach, doSNOW, progress, caret, dplyr, rsample, boot, metamisc and parallel. The validation notebook also uses pec, rms, openxlsx, knitr, rmarkdown and Pandoc.
 
-## Inputs and environment
+## Set up local copies
 
-- **Study records.** The analysis uses linked health records, existing input snapshots such as `data_final.rds` and `data7.rds`, JPHC predictions and fitted model objects including `sysdata.rda`. Access to these resources is required. Keep all individual records and generated outputs outside the public repository.
-- **Local paths.** In the working copy, map `D:/STUDY/` and `C:/Users/USER/` to the study directories and local profile. The folder name `external_stage_parameters` denotes an external parameter source. Check local package and software paths. Cached analyses that check pre-publication notebook hashes require matching local originals.
-- **Software.** The study used R 4.5.1, R Markdown, a C++ toolchain with OpenMP, Rcpp and RcppArmadillo. Packages include survival, pec, rms, data.table, dplyr, rsample, foreach, doSNOW and openxlsx. Model scoring uses local XGBoost and mexhaz resources. Some plots use separate StatsVisual graphics helpers. The economic model requires Windows, PowerShell and licensed TreeAge Pro Healthcare 2022.
-- **Execution.** Use an isolated R library. Some scripts install or remove packages, overwrite results or start parallel workers. Review these calls and set worker counts for your machine. No individual-level data, model objects, simulation inputs or checkpoint files are supplied.
-
-## Computational sequence
-
-1. [Cohort](01_cohort/) → [base models and split](02_base_models/). Use the primary analytical cohort and the random split. For missing data, work from `data_preparation/missingness_20261216` and run the analysis before the plot.
-2. [Reference cross-fitting](03_model_fusion/01_reference_cross_fitting.R) → [peer fraction](06_peer_fraction/01_table_s5.Rmd) → [validation scoring](03_model_fusion/02_validation_prediction.R) → [comparator recalibration](03_model_fusion/03_recalibrate_comparators.R). Use `leach/0924_risk_fusion_train` and `leach/0924_risk_fusion` as the two fusion working directories. The recalibration script reads both.
-3. [Overall validation](04_overall_validation/) → [subgroups](05_subgroup_validation/). For a fresh calculation, set `recalculate` to `true` in the overall, subgroup and peer-fraction notebooks. Review resume settings and existing caches. The original bootstrap extension scripts require earlier draws and intermediate objects. They document how the stored results were obtained.
-4. [Screening](07_screening/) uses both recalibrated cohorts. Save the screening results before drawing the overlap curves or preparing the trials. The Kaplan–Meier script takes four arguments in order, the project directory, data file, results file and figure name.
-5. [Target trials](08_target_trials/) → [Yinzhou projection](09_yinzhou_projection/). See the input details below.
-6. [Economic evaluation](10_cost_effectiveness/) uses the validation predictions, external stage parameters and TreeAge model files. The 2025 analysis reads previously estimated strategy means. The file map describes the full local dependency set, including inputs outside this repository.
-
-## Trial and census inputs
-
-With the restored working directory as the R working directory and authorised inputs in place, prepare the trial records as follows.
+The four files retain their study code and masked study paths. Start R in the repository root. The following optional setup creates a new working directory alongside the repository. It sets the paths and worker limits in local copies. It leaves the public sources and the model calculations unchanged.
 
 ```r
-library(data.table)
-source("TTE_two_trials_no_lookback_20261113/prepare_data.R")
-prepare_data("TTE_short_followup_common_20261113", ".")
+work <- file.path(normalizePath("..", winslash = "/"), "LEACH-LC-work")
+stopifnot(!file.exists(work))
+dir.create(work)
+work <- normalizePath(work, winslash = "/", mustWork = TRUE)
+ref <- file.path(work, "leach/0924_risk_fusion_train")
+val <- file.path(work, "leach/0924_risk_fusion")
+out <- file.path(work, "evaluation/main_analysis_R0p125")
+for (d in c(ref, val, out)) dir.create(d, recursive = TRUE)
+
+src <- c("01_personalised_fusion/01_reference_cross_fitting.R",
+         "01_personalised_fusion/02_validation_prediction.R",
+         "02_model_recalibration/recalibrate_comparators.R",
+         "03_model_validation/main_analysis_R0p125.Rmd")
+dest <- file.path(c(ref, val, work, out), basename(src))
+for (i in seq_along(src)) {
+  x <- readLines(src[i], encoding = "UTF-8", warn = FALSE)
+  x <- gsub("D:/STUDY/LEACH_LC/validation/code", work, x, fixed = TRUE)
+  x <- sub("^n_cores <- .*", "n_cores <- 2L", x)
+  writeLines(enc2utf8(x), dest[i], useBytes = TRUE)
+}
 ```
 
-Run `run_analysis.R` and `validate_analysis.R` in the common trial workflow before `run_full_target.R`. The full-target driver sources `prepare_target.R`. Run `prepare_figure.R` to export the absolute counts and linked bootstrap draws.
+Place the two authorised input files in the new `leach/` directory. The original fusion scripts request up to 64 workers. The setup above limits them to two. Each worker can hold a copy of the input data.
 
-For district estimates, place `census_2020.csv` beside `project_tte.R`. The required columns are `age`, `men`, `women` and `total`, one row for each age from 18 through 90. The [source citation](09_yinzhou_projection/01_standardise_to_census.R#L1-L8) refers to the 2020 Yinzhou census yearbook, volume 1, table 1-04, pages 18–21. Run the point estimates, bootstrap and interval summary in that order.
+## Execution order
+
+Run the following commands from the same R session after setup. Each fusion script starts in its own output directory in a fresh R process. The scripts calculate 13 peer fractions, including the primary value of 0.125.
+
+```r
+run_script <- function(script) {
+  old <- setwd(dirname(script))
+  on.exit(setwd(old))
+  status <- system2(file.path(R.home("bin"), "Rscript"),
+                    c("--vanilla", shQuote(basename(script))))
+  stopifnot(status == 0L)
+}
+run_script(dest[1])  # Out-of-fold reference predictions
+run_script(dest[2])  # Held-out validation predictions
+run_script(dest[3])  # Fit and apply comparator recalibrations
+rmarkdown::render(dest[4], params = list(recalculate = TRUE,
+                                        bootstrap_repeats = 1000L,
+                                        workers = 2L))
+```
+
+## Outputs
+
+The fusion scripts write participant-level predictions to the two fusion directories. Recalibration writes both cohorts under `evaluation/`. Keep these files private.
+
+The notebook writes `main_analysis_R0p125_results.rds` and `main_analysis_R0p125_tables.xlsx` in `evaluation/main_analysis_R0p125/`. The paired bootstrap resamples validation participants with their predictions fixed. Each draw uses the same sampled participants for all seven models. The workbook contains point estimates, percentile intervals and paired discrimination comparisons.
